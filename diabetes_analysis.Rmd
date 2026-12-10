@@ -1,0 +1,640 @@
+---
+title: "Diabetes Risk Factors: A Complete Statistical and Machine-Learning Analysis in R"
+author: "Sadia Sultana Tithi"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+always_allow_html: true
+output:
+  github_document:
+    toc: true
+    toc_depth: 2
+    fig_width: 9
+    fig_height: 5
+    dev: png
+    df_print: kable
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    theme: flatly
+    code_folding: show
+    df_print: paged
+    fig_width: 9
+    fig_height: 5
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, dpi = 110,
+                      fig.align = "center", fig.path = "figures/")
+options(width = 110, scipen = 999, dplyr.summarise.inform = FALSE)
+set.seed(2024)
+```
+
+# 1. Introduction
+
+This report analyses the **Diabetes Prediction Dataset**: 100,000 patient records with demographic and clinical
+variables plus a diabetes diagnosis. It uses the main analysis tools available in R / RStudio:
+
+| Part | Methods |
+|---|---|
+| Data preparation | import, cleaning, recoding, clinical categories, duplicate and missing-data checks |
+| Descriptive statistics | summary tables, distribution shape, grouped summaries |
+| Visualisation | histograms, density and ridgeline plots, box/violin plots, bar and mosaic plots, scatter plots, correlation matrix, pairs plot |
+| Inferential statistics | normality checks, t-test / Wilcoxon, χ² and Fisher tests, ANOVA / Kruskal-Wallis with post-hoc tests, effect sizes, correlation tests |
+| Regression | multiple linear regression with diagnostics; logistic regression with odds ratios, interaction, stepwise AIC and ROC |
+| Machine learning | train/test split, decision tree, random forest, LASSO; ROC comparison and variable importance |
+| Unsupervised learning | principal component analysis (PCA), k-means clustering |
+
+**Variables.**
+
+| Variable | Description |
+|---|---|
+| `gender` | Female / Male / Other |
+| `age` | Age in years (0.08–80) |
+| `hypertension` | 1 = has hypertension |
+| `heart_disease` | 1 = has heart disease |
+| `smoking_history` | never, former, current, not current, ever, No Info |
+| `bmi` | Body-mass index (kg/m²) |
+| `HbA1c_level` | Glycated haemoglobin (%), average blood sugar over about 3 months |
+| `blood_glucose_level` | Blood glucose (mg/dL) at measurement |
+| `diabetes` | **Outcome**, 1 = diabetic |
+
+```{r packages}
+library(tidyverse)     # dplyr, ggplot2, tidyr, readr, forcats, purrr
+library(knitr)
+library(kableExtra)
+library(skimr)
+library(psych)
+library(scales)
+library(patchwork)
+library(ggridges)
+library(ggpubr)
+library(corrplot)
+library(GGally)
+library(vcd)
+library(rstatix)
+library(effectsize)
+library(broom)
+library(car)
+library(MASS, exclude = "select")
+library(pROC)
+library(caret)
+library(rpart)
+library(randomForest)
+library(glmnet)
+library(cluster)
+library(factoextra)
+
+# A consistent palette and theme for every plot
+pal2 <- c("No diabetes" = "#257de0", "Diabetes" = "#f47230")
+theme_set(theme_minimal(base_size = 12) +
+          theme(panel.grid.minor = element_blank(), plot.title = element_text(face = "bold"),
+                legend.position = "top"))
+```
+
+# 2. Data import and preparation
+
+```{r import}
+raw <- read_csv("diabetes_prediction_dataset.csv", show_col_types = FALSE)
+dim(raw)
+glimpse(raw)
+```
+
+## 2.1 Data quality checks
+
+```{r quality}
+tibble(check = c("Missing values (all columns)", "Exact duplicate rows", "Gender = 'Other'",
+                 "Smoking history = 'No Info'", "Age < 1 year"),
+       count = c(sum(is.na(raw)), sum(duplicated(raw)), sum(raw$gender == "Other"),
+                 sum(raw$smoking_history == "No Info"), sum(raw$age < 1))) %>%
+  mutate(percent = percent(count / nrow(raw), accuracy = 0.01)) %>%
+  kable(caption = "Data quality summary") %>% kable_styling(full_width = FALSE)
+```
+
+There are **no missing values**, but there are **`r format(sum(duplicated(raw)), big.mark = ",")` exact duplicate rows**.
+We remove them, because repeated records would make tests look more precise than they are and would leak between
+train and test sets. The 18 records with `gender = "Other"` are too few to analyse as a group, so they are excluded.
+*No Info* in smoking history is kept as its own category: it is common (about a third of records) and not missing at random.
+
+```{r clean}
+df <- raw %>%
+  distinct() %>%
+  filter(gender != "Other") %>%
+  mutate(
+    gender          = factor(gender),
+    hypertension    = factor(hypertension, levels = 0:1, labels = c("No", "Yes")),
+    heart_disease   = factor(heart_disease, levels = 0:1, labels = c("No", "Yes")),
+    smoking_history = fct_collapse(smoking_history,
+                                   "Never" = "never", "Current" = "current",
+                                   "Former" = c("former", "not current", "ever"),
+                                   "No info" = "No Info") %>%
+                      fct_relevel("Never", "Former", "Current", "No info"),
+    diabetes        = factor(diabetes, levels = 0:1, labels = c("No diabetes", "Diabetes")),
+    # clinical categories
+    age_group   = cut(age, c(0, 18, 30, 45, 60, 81), right = FALSE,
+                      labels = c("<18", "18-29", "30-44", "45-59", "60+")),
+    bmi_cat     = cut(bmi, c(0, 18.5, 25, 30, Inf), right = FALSE,
+                      labels = c("Underweight", "Normal", "Overweight", "Obese")),
+    hba1c_cat   = cut(HbA1c_level, c(0, 5.7, 6.5, Inf), right = FALSE,
+                      labels = c("Normal (<5.7)", "Prediabetes (5.7-6.4)", "Diabetic range (>=6.5)")),
+    glucose_cat = cut(blood_glucose_level, c(0, 140, 200, Inf), right = FALSE,
+                      labels = c("<140", "140-199", ">=200"))
+  )
+cat("Analysis dataset:", format(nrow(df), big.mark = ","), "rows,", ncol(df), "columns\n")
+```
+
+# 3. Descriptive statistics
+
+```{r skim}
+skim_without_charts(df %>% select(age, bmi, HbA1c_level, blood_glucose_level, gender, hypertension,
+                                  heart_disease, smoking_history, diabetes))
+```
+
+```{r describe}
+df %>% select(age, bmi, HbA1c_level, blood_glucose_level) %>%
+  psych::describe() %>% as.data.frame() %>%
+  select(n, mean, sd, median, min, max, skew, kurtosis) %>%
+  round(2) %>% kable(caption = "Distribution of numeric variables") %>% kable_styling(full_width = FALSE)
+```
+
+## 3.1 Table 1: patient characteristics by diabetes status
+
+```{r table1}
+num_summary <- df %>%
+  pivot_longer(c(age, bmi, HbA1c_level, blood_glucose_level)) %>%
+  group_by(name, diabetes) %>%
+  summarise(v = sprintf("%.1f (%.1f)", mean(value), sd(value))) %>%
+  pivot_wider(names_from = diabetes, values_from = v) %>%
+  mutate(name = paste0(name, ", mean (SD)"))
+
+cat_summary <- df %>%
+  select(diabetes, gender, hypertension, heart_disease, smoking_history, bmi_cat) %>%
+  pivot_longer(-diabetes) %>%
+  count(name, value, diabetes) %>%
+  group_by(name, diabetes) %>% mutate(p = n / sum(n)) %>% ungroup() %>%
+  mutate(v = sprintf("%s (%.1f%%)", format(n, big.mark = ","), 100 * p)) %>%
+  select(-n, -p) %>%
+  pivot_wider(names_from = diabetes, values_from = v) %>%
+  mutate(name = paste0(name, ": ", value)) %>% select(-value)
+
+bind_rows(num_summary, cat_summary) %>%
+  rename(Characteristic = name) %>%
+  kable(caption = sprintf("Patient characteristics (n = %s; diabetes prevalence = %.1f%%)",
+                          format(nrow(df), big.mark = ","), 100 * mean(df$diabetes == "Diabetes"))) %>%
+  kable_styling(full_width = FALSE)
+```
+
+# 4. Exploratory visualisation
+
+## 4.1 Outcome and univariate distributions
+
+```{r outcome, fig.height = 3.5}
+df %>% count(diabetes) %>% mutate(p = n / sum(n)) %>%
+  ggplot(aes(diabetes, n, fill = diabetes)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = sprintf("%s (%.1f%%)", comma(n), 100 * p)), vjust = -0.4) +
+  scale_fill_manual(values = pal2) + scale_y_continuous(labels = comma, expand = expansion(c(0, 0.12))) +
+  labs(title = "Diabetes is the minority class", x = NULL, y = "patients")
+```
+
+```{r hist, fig.height = 6}
+num_vars <- c("age", "bmi", "HbA1c_level", "blood_glucose_level")
+plots <- map(num_vars, ~ ggplot(df, aes(.data[[.x]], fill = diabetes)) +
+               geom_histogram(bins = 40, position = "identity", alpha = 0.65) +
+               scale_fill_manual(values = pal2) + scale_y_continuous(labels = comma) +
+               labs(x = .x, y = "count", fill = NULL))
+wrap_plots(plots, ncol = 2, guides = "collect") +
+  plot_annotation(title = "Distributions of numeric variables by diabetes status") &
+  theme(legend.position = "top")
+```
+
+HbA1c and blood glucose are recorded at only a few distinct values (`r n_distinct(df$HbA1c_level)` and
+`r n_distinct(df$blood_glucose_level)` respectively). That is why their histograms look like spikes. BMI has a large spike at
+27.32, which looks like a mean value used to fill in missing BMI in the source data.
+
+```{r density-ridges, fig.height = 4.5}
+ggplot(df, aes(x = bmi, y = smoking_history, fill = diabetes)) +
+  geom_density_ridges(alpha = 0.6, scale = 1.1, rel_min_height = 0.005) +
+  scale_fill_manual(values = pal2) + coord_cartesian(xlim = c(10, 60)) +
+  labs(title = "BMI distribution by smoking history and diabetes status", x = "BMI (kg/m²)", y = NULL, fill = NULL)
+```
+
+```{r violin, fig.height = 4.5}
+df %>% select(diabetes, age, bmi, HbA1c_level, blood_glucose_level) %>%
+  pivot_longer(-diabetes) %>%
+  ggplot(aes(diabetes, value, fill = diabetes)) +
+  geom_violin(alpha = 0.5, colour = NA) +
+  geom_boxplot(width = 0.15, outlier.shape = NA, fill = "white") +
+  facet_wrap(~ name, scales = "free_y", nrow = 1) +
+  scale_fill_manual(values = pal2, guide = "none") +
+  labs(title = "Diabetic patients are older, heavier and have much higher HbA1c and glucose", x = NULL, y = NULL)
+```
+
+## 4.2 Diabetes prevalence across groups
+
+```{r prevalence, fig.height = 7}
+prev_plot <- function(var, title) {
+  df %>% group_by(level = .data[[var]]) %>%
+    summarise(n = n(), p = mean(diabetes == "Diabetes"),
+              lo = binom.test(sum(diabetes == "Diabetes"), n())$conf.int[1],
+              hi = binom.test(sum(diabetes == "Diabetes"), n())$conf.int[2]) %>%
+    ggplot(aes(level, p)) +
+    geom_col(fill = "#f47230", width = 0.65) +
+    geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.2, colour = "grey40") +
+    geom_hline(yintercept = mean(df$diabetes == "Diabetes"), linetype = 2, colour = "grey40") +
+    scale_y_continuous(labels = percent) + labs(title = title, x = NULL, y = "diabetes prevalence") +
+    theme(axis.text.x = element_text(angle = 25, hjust = 1))
+}
+(prev_plot("age_group", "Age group") | prev_plot("bmi_cat", "BMI category") | prev_plot("gender", "Gender")) /
+(prev_plot("hypertension", "Hypertension") | prev_plot("heart_disease", "Heart disease") |
+   prev_plot("smoking_history", "Smoking history")) +
+  plot_annotation(title = "Diabetes prevalence (95% CI) by patient group; dashed line = overall")
+```
+
+```{r mosaic, fig.height = 5}
+vcd::mosaic(~ hypertension + heart_disease + diabetes, data = df, shade = TRUE, legend = TRUE,
+            main = "Mosaic plot: hypertension × heart disease × diabetes (shaded by Pearson residuals)")
+```
+
+## 4.3 Clinical thresholds
+
+```{r thresholds, fig.height = 4.5}
+df %>% count(hba1c_cat, glucose_cat, diabetes) %>%
+  group_by(hba1c_cat, glucose_cat) %>% summarise(n = sum(n), p = sum(n[diabetes == "Diabetes"]) / sum(n)) %>%
+  ggplot(aes(glucose_cat, hba1c_cat, fill = p)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = sprintf("%.0f%%\n(n=%s)", 100 * p, comma(n))), size = 3.5) +
+  scale_fill_gradient(low = "#e8f1fc", high = "#1757ac", labels = percent, name = "diabetes") +
+  labs(title = "Diabetes prevalence by HbA1c and blood-glucose category",
+       x = "blood glucose (mg/dL)", y = "HbA1c (%)")
+```
+
+The table hides a sharper pattern. **Every** patient with HbA1c above 6.6 % or blood glucose above 200 mg/dL is labelled
+diabetic, and **no** patient with HbA1c below 5.7 % or glucose of 100 mg/dL or less is. The label therefore seems to be
+partly *derived from* these two laboratory values. This matters for the modelling below: those two features will dominate any model.
+
+```{r lab-rule}
+df %>% summarise(
+  `HbA1c > 6.6 or glucose > 200: % diabetic`  = percent(mean(diabetes[HbA1c_level > 6.6 | blood_glucose_level > 200] == "Diabetes")),
+  `HbA1c < 5.7 or glucose <= 100: % diabetic` = percent(mean(diabetes[HbA1c_level < 5.7 | blood_glucose_level <= 100] == "Diabetes"), 0.01),
+  `in between: % diabetic` = percent(mean(diabetes[between(HbA1c_level, 5.7, 6.6) & between(blood_glucose_level, 101, 200)] == "Diabetes"), 0.1)) %>%
+  kable() %>% kable_styling(full_width = FALSE)
+```
+
+## 4.4 Relationships between numeric variables
+
+```{r corr, fig.height = 5.5}
+cor_mat <- df %>%
+  transmute(age, bmi, HbA1c_level, blood_glucose_level,
+            hypertension = as.numeric(hypertension == "Yes"), heart_disease = as.numeric(heart_disease == "Yes"),
+            diabetes = as.numeric(diabetes == "Diabetes")) %>%
+  cor(method = "spearman")
+corrplot(cor_mat, method = "color", type = "lower", addCoef.col = "black", number.cex = 0.75,
+         tl.col = "black", tl.srt = 45, col = COL2("RdBu", 200), diag = FALSE,
+         title = "Spearman correlation matrix", mar = c(0, 0, 2, 0))
+```
+
+```{r pairs, fig.height = 7, fig.width = 9}
+df %>% slice_sample(n = 3000) %>%
+  select(age, bmi, HbA1c_level, blood_glucose_level, diabetes) %>%
+  ggpairs(aes(colour = diabetes, alpha = 0.4), columns = 1:4,
+          upper = list(continuous = wrap("cor", size = 3)),
+          lower = list(continuous = wrap("points", size = 0.6))) +
+  scale_colour_manual(values = pal2) + scale_fill_manual(values = pal2) +
+  labs(title = "Pairs plot (random sample of 3,000 patients)")
+```
+
+```{r scatter, fig.height = 4.5}
+df %>% slice_sample(n = 8000) %>%
+  ggplot(aes(age, bmi, colour = diabetes)) +
+  geom_point(alpha = 0.25, size = 0.8) +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), linewidth = 1.2, se = TRUE) +
+  scale_colour_manual(values = pal2) +
+  labs(title = "BMI rises with age until about 50, and diabetics sit higher at every age",
+       subtitle = "Random sample of 8,000 patients, GAM smoother", colour = NULL)
+```
+
+# 5. Statistical inference
+
+## 5.1 Normality
+
+With large samples, formal normality tests reject even trivial departures from normality. Shapiro-Wilk is also limited
+to 5,000 observations, so we test a random sample and rely mainly on Q-Q plots.
+
+```{r normality, fig.height = 4}
+smp <- df %>% slice_sample(n = 5000)
+map_dfr(num_vars, ~ tidy(shapiro.test(smp[[.x]])) %>% mutate(variable = .x)) %>%
+  select(variable, W = statistic, p.value) %>% kable(digits = 4, caption = "Shapiro-Wilk test (n = 5,000 sample)") %>%
+  kable_styling(full_width = FALSE)
+
+smp %>% pivot_longer(all_of(num_vars)) %>%
+  ggplot(aes(sample = value)) + stat_qq(size = 0.5, colour = "#257de0") + stat_qq_line(colour = "#f47230") +
+  facet_wrap(~ name, scales = "free", nrow = 1) + labs(title = "Normal Q-Q plots")
+```
+
+None of the variables is normally distributed, so we report **non-parametric tests alongside the parametric ones**.
+
+## 5.2 Comparing diabetic and non-diabetic patients
+
+```{r two-group}
+two_group <- map_dfr(num_vars, function(v) {
+  f <- as.formula(paste(v, "~ diabetes"))
+  t <- t.test(f, data = df)
+  w <- wilcox.test(f, data = df)
+  d <- cohens_d(f, data = df)
+  tibble(variable = v,
+         `mean (no diabetes)` = t$estimate[1], `mean (diabetes)` = t$estimate[2],
+         `Welch t` = t$statistic, `t-test p` = t$p.value, `Wilcoxon p` = w$p.value,
+         `Cohen's d` = -d$Cohens_d, magnitude = as.character(interpret_cohens_d(-d$Cohens_d)))
+})
+two_group %>% kable(digits = 3, caption = "Two-group comparisons") %>% kable_styling(full_width = FALSE)
+```
+
+## 5.3 Associations between categorical variables
+
+```{r chisq}
+cat_vars <- c("gender", "hypertension", "heart_disease", "smoking_history", "age_group", "bmi_cat")
+map_dfr(cat_vars, function(v) {
+  tab <- table(df[[v]], df$diabetes)
+  ch  <- chisq.test(tab)
+  tibble(variable = v, `chi-squared` = unname(ch$statistic), df = unname(ch$parameter), p.value = ch$p.value,
+         `Cramér's V` = cramers_v(tab)$Cramers_v_adjusted)
+}) %>% arrange(desc(`Cramér's V`)) %>%
+  kable(digits = 4, caption = "Pearson χ² tests of independence with diabetes") %>% kable_styling(full_width = FALSE)
+```
+
+```{r fisher-or}
+# 2x2 tables: odds ratios with exact (Fisher) confidence intervals
+map_dfr(c("hypertension", "heart_disease"), function(v) {
+  ft <- fisher.test(table(df[[v]], df$diabetes))
+  tibble(exposure = v, `odds ratio` = ft$estimate, `95% CI low` = ft$conf.int[1],
+         `95% CI high` = ft$conf.int[2], p.value = ft$p.value)
+}) %>% kable(digits = 3, caption = "Fisher's exact test: crude odds ratios") %>% kable_styling(full_width = FALSE)
+```
+
+## 5.4 More than two groups: BMI across smoking history
+
+```{r anova}
+aov_fit <- aov(bmi ~ smoking_history, data = df)
+summary(aov_fit)
+eta_squared(aov_fit)
+leveneTest(bmi ~ smoking_history, data = df)        # equal variances?
+kruskal_test(df, bmi ~ smoking_history)              # non-parametric alternative
+kruskal_effsize(df, bmi ~ smoking_history)
+```
+
+```{r posthoc}
+df %>% dunn_test(bmi ~ smoking_history, p.adjust.method = "holm") %>%
+  select(group1, group2, statistic, p.adj, p.adj.signif) %>%
+  kable(digits = 4, caption = "Dunn post-hoc test (Holm-adjusted)") %>% kable_styling(full_width = FALSE)
+```
+
+```{r posthoc-plot, fig.height = 4.5}
+ggboxplot(df %>% slice_sample(n = 20000), x = "smoking_history", y = "bmi", fill = "smoking_history",
+          palette = c("#257de0", "#00b894", "#f47230", "#bbbbbb"), outlier.shape = NA) +
+  coord_cartesian(ylim = c(10, 50)) +
+  stat_compare_means(method = "kruskal.test", label.y = 49) +
+  labs(title = "BMI by smoking history (Kruskal-Wallis)", x = NULL, y = "BMI") + theme(legend.position = "none")
+```
+
+The differences are statistically significant, but the effect size (η² from ANOVA and η²(H) from Kruskal-Wallis, both about 0.05) is **small**. With about 96,000 patients,
+almost any difference reaches p < 0.05, so effect sizes, not p-values, show what matters.
+
+## 5.5 Correlation tests
+
+```{r cor-tests}
+pairs_to_test <- list(c("age", "bmi"), c("age", "HbA1c_level"), c("bmi", "blood_glucose_level"),
+                      c("HbA1c_level", "blood_glucose_level"))
+map_dfr(pairs_to_test, function(p) {
+  pe <- cor.test(df[[p[1]]], df[[p[2]]], method = "pearson")
+  sp <- suppressWarnings(cor.test(df[[p[1]]], df[[p[2]]], method = "spearman", exact = FALSE))
+  tibble(pair = paste(p, collapse = " × "), `Pearson r` = pe$estimate, `95% CI` = sprintf("%.3f to %.3f", pe$conf.int[1], pe$conf.int[2]),
+         `Spearman ρ` = sp$estimate, p.value = pe$p.value)
+}) %>% kable(digits = 3, caption = "Correlation tests") %>% kable_styling(full_width = FALSE)
+```
+
+# 6. Regression modelling
+
+## 6.1 Multiple linear regression: what explains HbA1c?
+
+```{r lm}
+lm_fit <- lm(HbA1c_level ~ age + bmi + gender + hypertension + heart_disease + smoking_history, data = df)
+tidy(lm_fit, conf.int = TRUE) %>% kable(digits = 4, caption = "Linear model for HbA1c (%)") %>% kable_styling(full_width = FALSE)
+glance(lm_fit) %>% select(r.squared, adj.r.squared, sigma, AIC, nobs) %>% kable(digits = 4)
+vif(lm_fit)     # multicollinearity: (G)VIF near 1 means no problem
+```
+
+```{r lm-diag, fig.height = 6}
+par(mfrow = c(2, 2)); plot(lm_fit, which = 1:4, pch = ".", col = "#257de080"); par(mfrow = c(1, 1))
+```
+
+Age, BMI, hypertension and heart disease are significant predictors of HbA1c, but **R² is very small**. Among
+non-diabetic patients, HbA1c is close to random noise around 5.5 %. The diagnostic plots show a non-normal, spiky
+residual distribution, as expected for a lab value recorded at only a few levels.
+
+## 6.2 Logistic regression: risk factors for diabetes
+
+We fit two models:
+- **Model A, "clinical risk factors"**: demographic and comorbidity variables only. This answers *who is at risk*.
+- **Model B, "full"**: adds HbA1c and glucose. This mainly shows that the diagnosis follows these lab values.
+
+```{r logit}
+mA <- glm(diabetes ~ age + bmi + gender + hypertension + heart_disease + smoking_history,
+          data = df, family = binomial)
+mB <- update(mA, . ~ . + HbA1c_level + blood_glucose_level)
+
+or_table <- tidy(mA, conf.int = TRUE, exponentiate = TRUE) %>% filter(term != "(Intercept)")
+or_table %>% kable(digits = 3, caption = "Model A: adjusted odds ratios (per year of age, per BMI unit)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r forest, fig.height = 4.5}
+ggplot(or_table, aes(estimate, fct_reorder(term, estimate))) +
+  geom_vline(xintercept = 1, linetype = 2, colour = "grey50") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.2, colour = "grey40") +
+  geom_point(size = 3, colour = "#f47230") +
+  scale_x_log10() +
+  labs(title = "Adjusted odds ratios for diabetes (Model A)", x = "odds ratio (log scale, 95% CI)", y = NULL)
+```
+
+```{r logit-compare}
+anova(mA, mB, test = "LRT")
+tibble(model = c("A: clinical risk factors", "B: + HbA1c and glucose"),
+       AIC = c(AIC(mA), AIC(mB)),
+       `McFadden R²` = c(1 - mA$deviance / mA$null.deviance, 1 - mB$deviance / mB$null.deviance)) %>%
+  kable(digits = 3) %>% kable_styling(full_width = FALSE)
+```
+
+**Does the effect of BMI depend on age?** We test an interaction term:
+
+```{r interaction, fig.height = 4}
+mI <- update(mA, . ~ . + age:bmi)
+anova(mA, mI, test = "LRT")
+new <- expand_grid(age = c(30, 50, 70), bmi = seq(18, 45, 0.5), gender = "Female", hypertension = "No",
+                   heart_disease = "No", smoking_history = "Never")
+new$p <- predict(mI, new, type = "response")
+ggplot(new, aes(bmi, p, colour = factor(age))) + geom_line(linewidth = 1.2) +
+  scale_colour_manual(values = c("#257de0", "#00b894", "#f47230"), name = "age") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Predicted diabetes risk by BMI at three ages (interaction model)",
+       subtitle = "Female, never-smoker, no hypertension or heart disease", y = "predicted probability")
+```
+
+**Stepwise selection (AIC):**
+
+```{r stepaic}
+step_fit <- stepAIC(mI, direction = "both", trace = FALSE)
+formula(step_fit)
+```
+
+# 7. Machine learning
+
+We split the data 70/30 with stratification, train every model on the training set, and evaluate it on the untouched
+test set. Because the outcome is imbalanced (about 9 % diabetic), we report **ROC-AUC, sensitivity and specificity**, not just accuracy.
+
+```{r split}
+ml <- df %>% select(gender, age, hypertension, heart_disease, smoking_history, bmi, HbA1c_level,
+                    blood_glucose_level, diabetes)
+idx   <- createDataPartition(ml$diabetes, p = 0.7, list = FALSE)
+train <- ml[idx, ]; test <- ml[-idx, ]
+c(train = nrow(train), test = nrow(test), `prevalence train` = mean(train$diabetes == "Diabetes"),
+  `prevalence test` = mean(test$diabetes == "Diabetes"))
+```
+
+```{r models}
+# 1) Logistic regression
+glm_m  <- glm(diabetes ~ ., data = train, family = binomial)
+p_glm  <- predict(glm_m, test, type = "response")
+
+# 2) Decision tree (complexity parameter chosen by internal cross-validation)
+tree_m <- rpart(diabetes ~ ., data = train, method = "class", control = rpart.control(cp = 0.001, xval = 10))
+best_cp <- tree_m$cptable[which.min(tree_m$cptable[, "xerror"]), "CP"]
+tree_m <- prune(tree_m, cp = best_cp)
+p_tree <- predict(tree_m, test, type = "prob")[, "Diabetes"]
+
+# 3) Random forest (trained on a 25,000-row stratified subsample for speed)
+rf_idx <- createDataPartition(train$diabetes, p = min(1, 25000 / nrow(train)), list = FALSE)
+rf_m   <- randomForest(diabetes ~ ., data = train[rf_idx, ], ntree = 300, importance = TRUE)
+p_rf   <- predict(rf_m, test, type = "prob")[, "Diabetes"]
+
+# 4) LASSO logistic regression (lambda by 10-fold CV)
+x_tr <- model.matrix(diabetes ~ ., train)[, -1]; x_te <- model.matrix(diabetes ~ ., test)[, -1]
+lasso_cv <- cv.glmnet(x_tr, train$diabetes, family = "binomial", alpha = 1, type.measure = "auc")
+p_lasso  <- as.numeric(predict(lasso_cv, x_te, s = "lambda.1se", type = "response"))
+
+preds <- list(`Logistic regression` = p_glm, `Decision tree` = p_tree, `Random forest` = p_rf, LASSO = p_lasso)
+```
+
+```{r evaluate}
+evaluate <- function(p, name) {
+  r   <- roc(test$diabetes, p, levels = c("No diabetes", "Diabetes"), direction = "<", quiet = TRUE)
+  thr <- coords(r, "best", best.method = "youden", ret = "threshold")$threshold[1]
+  cm  <- confusionMatrix(factor(ifelse(p >= thr, "Diabetes", "No diabetes"), levels = levels(test$diabetes)),
+                         test$diabetes, positive = "Diabetes")
+  tibble(model = name, AUC = as.numeric(auc(r)),
+         `AUC 95% CI` = paste(sprintf("%.3f", ci.auc(r)[c(1, 3)]), collapse = " – "),
+         threshold = thr, sensitivity = cm$byClass["Sensitivity"], specificity = cm$byClass["Specificity"],
+         `balanced acc.` = cm$byClass["Balanced Accuracy"], accuracy = cm$overall["Accuracy"])
+}
+results <- imap_dfr(preds, evaluate) %>% arrange(desc(AUC))
+results %>% kable(digits = 3, caption = "Test-set performance (threshold = Youden's J)") %>% kable_styling(full_width = FALSE)
+```
+
+```{r roc, fig.height = 5}
+rocs <- imap(preds, ~ roc(test$diabetes, .x, levels = c("No diabetes", "Diabetes"), direction = "<", quiet = TRUE))
+ggroc(rocs, legacy.axes = TRUE, linewidth = 1) +
+  geom_abline(linetype = 2, colour = "grey60") +
+  scale_colour_manual(values = c("#257de0", "#f47230", "#00b894", "#f2a600"),
+                      labels = sprintf("%s (AUC %.3f)", names(rocs), map_dbl(rocs, ~ as.numeric(auc(.x))))) +
+  labs(title = "ROC curves on the test set", x = "1 − specificity", y = "sensitivity", colour = NULL) +
+  theme(legend.position = c(0.7, 0.25))
+```
+
+```{r tree-plot, fig.height = 6, fig.width = 10}
+plot(tree_m, uniform = TRUE, margin = 0.05, main = "Pruned decision tree")
+text(tree_m, use.n = FALSE, all = FALSE, cex = 0.7, pretty = 0)
+```
+
+```{r importance, fig.height = 4.5}
+imp <- importance(rf_m, type = 1) %>% as.data.frame() %>% rownames_to_column("variable")
+p1 <- ggplot(imp, aes(MeanDecreaseAccuracy, fct_reorder(variable, MeanDecreaseAccuracy))) +
+  geom_col(fill = "#257de0") + labs(title = "Random forest importance", x = "mean decrease in accuracy", y = NULL)
+lasso_coef <- coef(lasso_cv, s = "lambda.1se") %>% as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("term") %>% rename(coef = 2) %>% filter(term != "(Intercept)", coef != 0)
+p2 <- ggplot(lasso_coef, aes(coef, fct_reorder(term, coef), fill = coef > 0)) + geom_col(show.legend = FALSE) +
+  scale_fill_manual(values = c("#257de0", "#f47230")) +
+  labs(title = "LASSO coefficients (λ 1-SE)", x = "log-odds per unit", y = NULL)
+p1 | p2
+```
+
+**Without the lab values:** how well can routine information alone (age, BMI, sex, smoking, hypertension, heart disease)
+screen for diabetes?
+
+```{r screening}
+glm_screen <- glm(diabetes ~ age + bmi + gender + hypertension + heart_disease + smoking_history, data = train, family = binomial)
+evaluate(predict(glm_screen, test, type = "response"), "Logistic regression, no lab values") %>%
+  kable(digits = 3) %>% kable_styling(full_width = FALSE)
+```
+
+# 8. Unsupervised learning
+
+## 8.1 Principal component analysis
+
+```{r pca, fig.height = 4.5}
+pca_data <- df %>% select(age, bmi, HbA1c_level, blood_glucose_level)
+pca <- prcomp(pca_data, scale. = TRUE)
+summary(pca)
+pca_smp <- sample(nrow(df), 4000)
+fviz_eig(pca, addlabels = TRUE, barfill = "#257de0", barcolor = "#257de0") + labs(title = "Variance explained") |
+fviz_pca_biplot(pca, geom.ind = "point", select.ind = list(name = as.character(pca_smp)),
+                habillage = df$diabetes, palette = unname(pal2), alpha.ind = 0.3, col.var = "black", repel = TRUE,
+                addEllipses = FALSE, title = "PCA biplot (4,000-patient sample)")
+```
+
+## 8.2 k-means clustering
+
+```{r kmeans-k, fig.height = 3.8}
+km_smp <- df %>% slice_sample(n = 5000)
+km_x   <- scale(km_smp %>% select(age, bmi, HbA1c_level, blood_glucose_level))
+fviz_nbclust(km_x, kmeans, method = "wss", k.max = 8, nstart = 20) + labs(title = "Elbow method") |
+fviz_nbclust(km_x, kmeans, method = "silhouette", k.max = 8, nstart = 20) + labs(title = "Silhouette method")
+```
+
+```{r kmeans, fig.height = 4.5}
+km <- kmeans(km_x, centers = 3, nstart = 50)
+km_smp$cluster <- factor(km$cluster)
+fviz_cluster(km, data = km_x, geom = "point", ellipse.type = "convex", alpha = 0.3, ggtheme = theme_minimal(),
+             palette = c("#257de0", "#00b894", "#f47230"), main = "k-means clusters (k = 3) in PCA space")
+km_smp %>% group_by(cluster) %>%
+  summarise(n = n(), age = mean(age), bmi = mean(bmi), HbA1c = mean(HbA1c_level),
+            glucose = mean(blood_glucose_level), `hypertension %` = 100 * mean(hypertension == "Yes"),
+            `diabetes %` = 100 * mean(diabetes == "Diabetes")) %>%
+  kable(digits = 1, caption = "Cluster profiles") %>% kable_styling(full_width = FALSE)
+```
+
+# 9. Conclusions
+
+1. **Prevalence and data quality.** After removing duplicate records, `r percent(mean(df$diabetes == "Diabetes"), 0.1)` of
+   patients are diabetic. The data has no missing values, but BMI shows signs of imputation (a spike at 27.32), and
+   HbA1c and glucose are recorded at only a few levels.
+2. **Risk factors.** Diabetes is strongly associated with **age, BMI, hypertension and heart disease**. In the adjusted
+   logistic model (Model A) each extra year of age raises the odds by about 5 % and each BMI unit by about 9 %. Hypertension and
+   heart disease each roughly **double** the odds, and men have about 35 % higher odds than women. Former smokers have the highest
+   *crude* prevalence (about 14 %), but they are also the oldest group: after adjustment, former smoking is no longer significant,
+   while current smoking keeps a modest effect (OR ≈ 1.24).
+3. **Lab values define the label.** HbA1c above 6.6 % or glucose above 200 mg/dL always means "diabetes" in this data, so
+   models that include these values reach very high discrimination (test AUC ≈ 0.96 for logistic regression, LASSO and
+   random forest). Those scores reflect how the diagnosis was defined, not true early prediction.
+4. **Screening without lab tests** still works reasonably well (test AUC ≈ 0.83) using only age, BMI, sex, smoking and
+   comorbidities. That is the more realistic use case: deciding who should be tested.
+5. **Statistical vs practical significance.** With about 96,000 records almost every test gives p < 0.001. Effect sizes (Cohen's d,
+   Cramér's V, η²) put this in proportion: for example, smoking history explains only about 5 % of the variance in BMI (η² ≈ 0.05).
+6. **Unsupervised structure.** k-means (k = 3) on age, BMI, HbA1c and glucose separates a *young, lean* group, a
+   *middle-aged group with low HbA1c* and an *older, heavier group with higher HbA1c and glucose*. Almost all diabetic
+   patients fall in the last group (see the cluster profile table).
+
+**Limitations.** The data is cross-sectional with no information on its provenance, so the associations are not causal. The outcome
+appears to be derived from the lab values, and 'No info' smoking status is common.
+
+```{r session}
+sessionInfo()
+```
